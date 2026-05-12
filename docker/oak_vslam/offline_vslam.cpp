@@ -23,6 +23,8 @@
 #include <opencv2/opencv.hpp>
 #include <nlohmann/json.hpp>
 
+#include <Eigen/Geometry>
+
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -78,15 +80,46 @@ int main(int argc, char** argv) {
     rtabmap::Transform opticalTransform(0,0,1,0, -1,0,0,0, 0,-1,0,0);
     rtabmap::Transform localTransform = rtabmap::Transform::getIdentity() * opticalTransform.inverse();
 
+    // Camera-frame fix-up matrix.
+    //
+    // Triangulated empirically from two observations:
+    //  - `pose * opticalTransform` produced an FRD camera frame
+    //    (forward=+X, right=+Y, down=+Z).
+    //  - `pose * [[0,0,1],[1,0,0],[0,1,0]]` produced a BLD frame
+    //    (forward=-X, right=-Y, down=+Z) — i.e. the previous frame
+    //    rotated 180° around its Z (down) axis.
+    //
+    // Neither is OpenCV optical RDF (right, down, forward). To go from BLD →
+    // RDF, right-multiply by R_BLD_from_RDF = [[0,0,-1],[-1,0,0],[0,1,0]].
+    // Composing that with the BLD-producing matrix yields the matrix below.
+    //
+    // The composition is no longer a simple "optical/baselink" change of basis
+    // because rtabmap's effective output frame doesn't match either of the
+    // standard ROS conventions we assumed — this matrix encodes the specific
+    // rotation needed to land on OpenCV optical.
+    const rtabmap::Transform R_camera_fix(
+        0, 1, 0, 0,
+        0, 0, -1, 0,
+        -1, 0, 0, 0);
+
     rtabmap::StereoCameraModel model(
         "oak", fx, fy, cx, cy, baseline, localTransform, cv::Size(width, height));
 
     auto& itc = calib["imu_to_cam"];
+    // imu_to_cam from depthai: takes IMU body vectors to camera optical vectors.
     rtabmap::Transform imuLocalTransform(
         (double)itc[0][0], (double)itc[0][1], (double)itc[0][2], (double)itc[0][3] * 0.01,
         (double)itc[1][0], (double)itc[1][1], (double)itc[1][2], (double)itc[1][3] * 0.01,
         (double)itc[2][0], (double)itc[2][1], (double)itc[2][2], (double)itc[2][3] * 0.01);
-    imuLocalTransform = localTransform * imuLocalTransform;
+    // RTAB-Map's IMU.localTransform: ROS convention "pose of IMU IN base"
+    // (Option A) = T_base←imu. Compose as:
+    //   T_base←imu = T_base←optical * T_optical←imu
+    //              = opticalTransform * imu_to_cam (loaded)
+    // Empirical debug print of the previous Option B form
+    // (imu_to_cam.inverse() * localTransform) had roll=π, which would have
+    // caused RTAB-Map to see the camera upside-down at t=0 — that matched
+    // the observed world-frame tilt.
+    imuLocalTransform = opticalTransform * imuLocalTransform;
 
     // -----------------------------------------------------------------------
     // 2. IMU buffers — same structure as RTABMapVIO::Impl
@@ -106,7 +139,27 @@ int main(int argc, char** argv) {
     };
     loadImu("imu_acc.csv",  accBuffer);
     loadImu("imu_gyro.csv", gyroBuffer);
-    std::cout << "IMU: " << accBuffer.size() << " acc, " << gyroBuffer.size() << " gyro samples\n";
+
+    // Rotation buffer (qx, qy, qz, qw) from BNO086 rotation_vector (Eigen for slerp).
+    std::map<double, Eigen::Quaternionf> rotBuffer;
+    {
+        std::ifstream f(path("imu_rotation.csv"));
+        if(f) {
+            std::string line;
+            std::getline(f, line); // header
+            while(std::getline(f, line)) {
+                auto t = splitCsv(line);
+                if(t.size() < 5) continue;
+                double stamp = std::stod(t[0]) * 1e-9;
+                // Eigen::Quaternionf(w, x, y, z) — note the W-first constructor!
+                rotBuffer.emplace(stamp, Eigen::Quaternionf(
+                    std::stof(t[4]), std::stof(t[1]), std::stof(t[2]), std::stof(t[3])));
+            }
+        }
+    }
+    std::cout << "IMU: " << accBuffer.size() << " acc, "
+              << gyroBuffer.size() << " gyro, "
+              << rotBuffer.size() << " rotation samples\n";
 
     // -----------------------------------------------------------------------
     // 3. Frame timestamps
@@ -176,15 +229,59 @@ int main(int argc, char** argv) {
             interp(accBuffer,  acc);
             interp(gyroBuffer, gyro);
 
-            data.setIMU(rtabmap::IMU(
-                gyro, cv::Mat::eye(3,3,CV_64FC1),
-                acc,  cv::Mat::eye(3,3,CV_64FC1),
-                imuLocalTransform));
+            // Interpolate rotation_vector via SLERP. Pre-clean older entries
+            // to keep the buffer bounded (mirrors the acc/gyro interp pattern).
+            cv::Vec4d orient(0,0,0,1);
+            bool haveOrient = false;
+            Eigen::Quaternionf qOut;
+            if(!rotBuffer.empty()) {
+                auto iterB = rotBuffer.lower_bound(stamp);
+                if(iterB == rotBuffer.end()) {
+                    --iterB;
+                    qOut = iterB->second;
+                    haveOrient = true;
+                } else if(iterB != rotBuffer.begin()) {
+                    auto iterA = std::prev(iterB);
+                    float t = float((stamp - iterA->first) / (iterB->first - iterA->first));
+                    qOut = iterA->second.slerp(t, iterB->second);
+                    haveOrient = true;
+                    rotBuffer.erase(rotBuffer.begin(), iterA);
+                } else {
+                    qOut = iterB->second;
+                    haveOrient = true;
+                }
+            }
+            if(haveOrient) {
+                // NOTE: rtabmap::IMU expects orientation Vec4d as (w, x, y, z),
+                // NOT the ROS-standard (x, y, z, w). Empirically verified by
+                // A/B testing both conventions — only wxyz gives an initial
+                // pose with roll≈0 (camera right-side-up). This is undocumented
+                // in rtabmap and surprising; deviating from this order produces
+                // a camera that RTAB-Map thinks is rotated 180° at t=0.
+                orient = {qOut.w(), qOut.x(), qOut.y(), qOut.z()};
+            }
+
+            if(haveOrient) {
+                data.setIMU(rtabmap::IMU(
+                    orient, cv::Mat::eye(3,3,CV_64FC1),
+                    gyro,   cv::Mat::eye(3,3,CV_64FC1),
+                    acc,    cv::Mat::eye(3,3,CV_64FC1),
+                    imuLocalTransform));
+            } else {
+                data.setIMU(rtabmap::IMU(
+                    gyro, cv::Mat::eye(3,3,CV_64FC1),
+                    acc,  cv::Mat::eye(3,3,CV_64FC1),
+                    imuLocalTransform));
+            }
         }
 
         rtabmap::OdometryInfo info;
         auto pose = odom->process(data, &info);
-        pose = localTransform * pose * localTransform.inverse();
+        // Re-express camera's local axes into OpenCV optical RDF (project's
+        // standard camera convention). World frame is unchanged (Z-up,
+        // gravity-aligned from IMU init). Deltas computed downstream are in
+        // the optical local frame.
+        pose = pose * R_camera_fix;
 
         rtabmap::Transform delta = prevPose.inverse() * pose;
         prevPose = pose;

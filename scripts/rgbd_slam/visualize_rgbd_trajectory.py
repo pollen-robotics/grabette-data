@@ -7,6 +7,7 @@ Usage:
     uv run python scripts/rgbd_slam/visualize_rgbd_trajectory.py <episode_dir> --video-skip 3
 """
 
+import json
 import sys
 import time
 from pathlib import Path
@@ -18,6 +19,50 @@ import pandas as pd
 import rerun as rr
 import rerun.blueprint as rrb
 from scipy.spatial.transform import Rotation
+
+
+def _gravity_align(positions: np.ndarray, quaternions: np.ndarray,
+                   oak_dir: Path, n_samples: int = 50, account_for_rotate_180: bool = False
+                   ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Rotate trajectory so gravity (in WORLD frame) points to world -Z.
+
+    Critical: we have to compute gravity in the *world frame*, not the
+    camera frame, before computing the align rotation. With rtabmap's
+    IMU-init, the first pose's orientation is non-identity (world ≠ camera
+    at t=0), so camera-frame gravity and world-frame gravity differ by
+    that initial rotation.
+
+    Pipeline:
+      1. Average first `n_samples` accel readings → gravity in IMU frame.
+      2. Transform to optical camera frame via calib's imu_to_cam.
+      3. Rotate through the first pose's orientation to get gravity in
+         the trajectory's world frame.
+      4. Find shortest-arc rotation R_align that maps world-gravity to (0,0,-1).
+      5. Apply R_align (left-multiply) to all poses.
+
+    Returns (positions, quaternions, g_world_unit) where g_world_unit is the
+    measured gravity direction in the original (pre-align) world frame.
+    """
+    imu_acc = pd.read_csv(oak_dir / "imu_acc.csv")
+    g_imu = imu_acc[["ax", "ay", "az"]].iloc[:n_samples].mean().to_numpy()
+
+    calib = json.loads((oak_dir / "calib_offline.json").read_text())
+    R_imu_to_cam = np.array(calib["imu_to_cam"])[:3, :3]
+    g_cam = R_imu_to_cam @ g_imu
+    if account_for_rotate_180:
+        g_cam = np.array([-g_cam[0], -g_cam[1], g_cam[2]])
+    g_cam_unit = g_cam / np.linalg.norm(g_cam)
+
+    # Project gravity into world frame using the FIRST pose's orientation.
+    R_world_from_cam0 = Rotation.from_quat(quaternions[0])
+    g_world_unit = R_world_from_cam0.apply(g_cam_unit)
+
+    # Align world gravity to (0, 0, -1).
+    R_align, _ = Rotation.align_vectors([[0.0, 0.0, -1.0]], [g_world_unit])
+
+    new_pos = R_align.apply(positions)
+    new_quats = (R_align * Rotation.from_quat(quaternions)).as_quat()
+    return new_pos, new_quats, g_world_unit
 
 
 
@@ -78,7 +123,14 @@ def _log_oak_imu(imu_data: dict, t0: float):
 @click.option('--show-video/--no-video', default=True, help='Show camera frames')
 @click.option('--video-skip', default=5, help='Show every Nth frame')
 @click.option('--app-id', default='grabette_viz', help='Rerun application ID')
-def main(episode_dir, show_video, video_skip, app_id):
+@click.option('--gravity-align/--no-gravity-align', default=False,
+              help='Rotate trajectory so first IMU gravity maps to world -Z (viz only)')
+@click.option('--rotate180/--no-rotate180', default=False,
+              help='Account for on-device setImageOrientation(ROTATE_180_DEG). '
+                   'Default OFF: empirically, stereo.rectifiedLeft/depth do NOT '
+                   'honor the per-camera image orientation, so SLAM ran on '
+                   'factory-oriented frames.')
+def main(episode_dir, show_video, video_skip, app_id, gravity_align, rotate180):
     """Visualize OAK SLAM trajectory from a processed episode directory."""
     episode_dir = Path(episode_dir)
     oak_dir = episode_dir / "oak"
@@ -108,6 +160,23 @@ def main(episode_dir, show_video, video_skip, app_id):
         print("Error: No valid poses found!")
         sys.exit(1)
 
+    g_unit_for_log = None  # gravity direction in trajectory frame (pre-align)
+    if gravity_align:
+        if not oak_dir.is_dir():
+            print("Error: --gravity-align requires the oak/ subdir (run convert_episode_to_oak.py first)")
+            sys.exit(1)
+        positions, quaternions, g_unit_for_log = _gravity_align(
+            positions, quaternions, oak_dir, account_for_rotate_180=rotate180,
+        )
+        print(f"\n=== Gravity Alignment ===")
+        print(f"  Measured g in SLAM camera frame (unit, rotate180={rotate180}): "
+              f"[{g_unit_for_log[0]:+.3f}, {g_unit_for_log[1]:+.3f}, {g_unit_for_log[2]:+.3f}]")
+        print(f"  Rotated so that direction now maps to [0, 0, -1] (world -Z)")
+        # Also rotate the position/quaternion columns we still need from df_valid
+        df_valid = df_valid.copy()
+        df_valid.loc[:, ['x', 'y', 'z']] = positions
+        df_valid.loc[:, ['q_x', 'q_y', 'q_z', 'q_w']] = quaternions
+
     print(f"\n=== Trajectory Statistics ===")
     for ax, name in enumerate(['X', 'Y', 'Z']):
         lo, hi = positions[:, ax].min(), positions[:, ax].max()
@@ -128,24 +197,29 @@ def main(episode_dir, show_video, video_skip, app_id):
     else:
         print("IMU: not found (expected oak/imu_acc.csv and oak/imu_gyro.csv)")
 
-    # --- Open raw video ---
-    video_path = episode_dir / "raw_video.mp4"
+    # --- Open OAK left video (what the SLAM actually saw) ---
+    # We use oakd_left.mp4 — NOT raw_video.mp4 — because:
+    #   1. raw_video.mp4 is the RPi fisheye camera, not the SLAM input.
+    #   2. oakd_left.mp4 is the rectified SLAM input; its frames are 1:1
+    #      with the trajectory (encoder order == SLAM frame_idx), so no
+    #      timestamp arithmetic is needed.
+    video_path = episode_dir / "oakd_left.mp4"
     print(f"Looking for video at: {video_path}  (exists={video_path.exists()})")
     video_cap = None
     video_fps = None
     if show_video and video_path.exists():
         video_cap = cv2.VideoCapture(str(video_path))
         if not video_cap.isOpened():
-            print("Warning: Could not open raw_video.mp4")
+            print("Warning: Could not open oakd_left.mp4")
             video_cap = None
         else:
             video_fps = video_cap.get(cv2.CAP_PROP_FPS)
             n_vframes = int(video_cap.get(cv2.CAP_PROP_FRAME_COUNT))
             vid_w = int(video_cap.get(cv2.CAP_PROP_FRAME_WIDTH))
             vid_h = int(video_cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-            print(f"Video: {n_vframes} frames at {video_fps:.2f} fps ({vid_w}x{vid_h})")
+            print(f"OAK left video: {n_vframes} frames at {video_fps:.2f} fps ({vid_w}x{vid_h})")
     elif show_video:
-        print("Video: raw_video.mp4 not found, camera feed disabled")
+        print("Video: oakd_left.mp4 not found, camera feed disabled")
 
     # --- Initialize Rerun ---
     rr.init(app_id, spawn=True)
@@ -187,6 +261,33 @@ def main(episode_dir, show_video, video_skip, app_id):
     rr.log("world/trajectory_full", rr.LineStrips3D(positions, colors=[0, 255, 0]), static=True)
     rr.log("world/start", rr.Points3D(positions[0], colors=[0, 255, 0], radii=0.01), static=True)
     rr.log("world/end", rr.Points3D(positions[-1], colors=[255, 0, 0], radii=0.01), static=True)
+
+    # Gravity arrow in WORLD frame: rotate the camera-frame gravity vector
+    # by the camera's first orientation to express it in world coords. After
+    # `--gravity-align`, this should be ~(0, 0, -1) by construction (since the
+    # align step now operates on world-frame gravity, not camera-frame).
+    g_world = None
+    if oak_dir.is_dir():
+        try:
+            imu_acc = pd.read_csv(oak_dir / "imu_acc.csv")
+            g_imu = imu_acc[["ax", "ay", "az"]].iloc[:50].mean().to_numpy()
+            calib = json.loads((oak_dir / "calib_offline.json").read_text())
+            R_imu_to_cam = np.array(calib["imu_to_cam"])[:3, :3]
+            g_cam = R_imu_to_cam @ g_imu
+            g_cam /= np.linalg.norm(g_cam)
+            R_world_from_cam = Rotation.from_quat(quaternions[0])
+            g_world = R_world_from_cam.apply(g_cam)
+        except Exception as e:
+            print(f"(gravity arrow disabled: {e})")
+    if g_world is not None:
+        print(f"  Gravity in WORLD frame (should be ~(0,0,-1) with --gravity-align): "
+              f"[{g_world[0]:+.3f}, {g_world[1]:+.3f}, {g_world[2]:+.3f}]")
+        rr.log("world/gravity", rr.Arrows3D(
+            origins=[positions[0].tolist()],
+            vectors=[(g_world * 0.3).tolist()],
+            colors=[[255, 255, 0]],
+            labels=["g (world)"],
+        ), static=True)
 
     # --- Build pose lookup ---
     pose_map = {}
@@ -232,19 +333,23 @@ def main(episode_dir, show_video, video_skip, app_id):
             ))
 
         if video_cap is not None:
-            vframe_idx = int(t * video_fps)
-            video_cap.set(cv2.CAP_PROP_POS_FRAMES, vframe_idx)
+            # oakd_left.mp4 frames are 1:1 with SLAM trajectory frame_idx —
+            # both came from the same StereoDepth output in encoding order.
+            video_cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
             ret, frame = video_cap.read()
             if ret:
-                frame_rgb = cv2.cvtColor(
-                    cv2.resize(frame, (648, 486), interpolation=cv2.INTER_AREA),
-                    cv2.COLOR_BGR2RGB,
-                )
-                rr.log("camera_feed", rr.Image(frame_rgb))
+                frame_disp = cv2.resize(frame, (640, 400), interpolation=cv2.INTER_AREA)
+                # stereo.rectifiedLeft does NOT honor camera setImageOrientation
+                # (verified empirically: depth + rectified outputs come out in
+                # factory orientation regardless). Rotate at viz time to match
+                # the user's intuition. This is for DISPLAY ONLY — the actual
+                # SLAM ran on un-rotated frames.
+                frame_disp = cv2.rotate(frame_disp, cv2.ROTATE_180)
+                rr.log("camera_feed", rr.Image(frame_disp))
 
         if frame_i % (video_skip * 10) == 0:
             n_vframes_logged = frame_i // video_skip + 1
-            print(f"  Frame {frame_i}/{n_total}  video_idx={int(t * video_fps) if video_cap else '-'}  logged={n_vframes_logged}", end='\r')
+            print(f"  Frame {frame_i}/{n_total}  video_idx={frame_idx if video_cap else '-'}  logged={n_vframes_logged}", end='\r')
 
     print(f"\nVisualization complete.")
     print(f"  Green line: full trajectory (static)")
