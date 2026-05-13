@@ -124,7 +124,10 @@ def _log_oak_imu(imu_data: dict, t0: float):
 @click.option('--video-skip', default=5, help='Show every Nth frame')
 @click.option('--app-id', default='grabette_viz', help='Rerun application ID')
 @click.option('--gravity-align/--no-gravity-align', default=False,
-              help='Rotate trajectory so first IMU gravity maps to world -Z (viz only)')
+              help='Re-align trajectory so first IMU gravity maps to world -Z. '
+                   'Normally NOT needed — run_oak_slam already does this when '
+                   'producing camera_trajectory.csv. Use for legacy CSVs that '
+                   'predate the in-pipeline gravity align.')
 @click.option('--rotate180/--no-rotate180', default=False,
               help='Account for on-device setImageOrientation(ROTATE_180_DEG). '
                    'Default OFF: empirically, stereo.rectifiedLeft/depth do NOT '
