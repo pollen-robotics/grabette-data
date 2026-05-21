@@ -4,6 +4,14 @@ SLAM orchestration and LeRobot dataset generation for the GRABETTE project.
 
 Takes raw episode recordings (video + IMU) from [Grabette](https://github.com/SteveNguyen/grabette), runs ORB-SLAM3 in Docker to produce camera trajectories, and converts everything into a [LeRobot v3](https://huggingface.co/docs/lerobot) dataset (Parquet + MP4) ready for policy training.
 
+> **Output convention (non-negotiable).** Every per-frame pose in the produced
+> LeRobot dataset is the **camera-site SE(3) in a Z-up gravity-aligned world
+> frame**. The downstream lerobot training pipeline builds 11D action deltas
+> as `R[t].T @ Δpos_world` and `R[t].T @ R[t+1]` — camera-local at time t —
+> so the pose stored here must be the camera frame, not whatever the
+> underlying tracker reported natively. The branches in this repo differ in
+> how they reach that frame; see "Tracking source" below.
+
 ## Data flow
 
 ```
@@ -190,7 +198,57 @@ uv run python scripts/generate_dataset.py \
 | `observation.joints` | float32 | (2,) | ANGL stream: [proximal, distal] rad |
 | `action` | float32 | (2,) | joints[t+1] (next-step angle) |
 
-Poses are gravity-aligned (Z-up) directly from ORB-SLAM3's IMU initialization. The 6D pose is position + axis-angle rotation.
+`observation.pose` is the **camera-site** SE(3) in a Z-up gravity-aligned
+world. Position is in meters; orientation is axis-angle. The downstream
+training pipeline expands this into 11D camera-local deltas.
+
+#### Tracking source
+
+`generate_dataset.py` reads from `camera_trajectory.csv` (or
+`mapping_camera_trajectory.csv` as a fallback). What writes that file
+depends on the branch:
+
+| Branch                 | Tracker             | Produces `camera_trajectory.csv` how?                                         |
+|------------------------|---------------------|-------------------------------------------------------------------------------|
+| `main` (RPi+IMU SLAM)  | ORB-SLAM3           | `create_map.py` + `batch_slam.py` — directly the camera-site pose.            |
+| `rgbd` (OAK-D SLAM)    | OAK-D SLAM          | `scripts/rgbd_slam/*` — directly the camera-site pose.                        |
+| `quest`                | Quest right-hand controller | **Two-step**: see "Quest workflow" below — `r_hand_traj.json` is the controller pose, NOT the camera pose. |
+
+##### Quest workflow (when using the quest-branch Grabette)
+
+The Quest reports the right-hand controller pose. The controller is rigidly
+mounted on the Grabette body, but at a non-trivial rotation/translation; the
+controller frame is therefore **not** the camera frame. A one-time
+calibration captures the rigid controller→camera transform (Umeyama
+position alignment + mean orientation offset, fitted against a SLAM
+trajectory from the same device), saved to
+`config/quest_to_camera_calibration.json`. The transform is:
+
+```
+p_cam = scale * R_world @ p_quest + t
+R_cam = R_world @ R_quest @ R_body
+```
+
+Apply it to every episode before `generate_dataset.py`:
+
+```bash
+uv run python scripts/batch_transform_quest.py \
+    -i ~/data/dataset \
+    -c config/quest_to_camera_calibration.json
+```
+
+This writes `camera_trajectory.csv` + `slam_metadata.json` per episode. If
+you forget this step, `generate_dataset.py` will either (a) refuse to run
+because no `camera_trajectory.csv` exists, or (b) silently use a SLAM CSV
+from a previous run that may not be from this device — neither is what
+you want. Quick sanity check after the transform: open
+`camera_trajectory.csv` and confirm that the rotation, when rendered as a
+3×3 matrix, has its third column pointing along the direction the camera
+is *looking* at that frame (OpenCV optical-axis convention).
+
+To compute the calibration for a new device (one-off), use
+`transform_quest_trajectory.py --slam <slam_csv> --quest <hand_json> --save-calibration <out>.json`
+on an episode where both SLAM and Quest were recorded simultaneously.
 
 ### 5. Push dataset to Hugging Face Hub
 
