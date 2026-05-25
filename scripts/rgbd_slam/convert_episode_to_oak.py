@@ -99,9 +99,12 @@ def convert_episode(ep_dir: Path, force: bool = False) -> Path:
         if n < n_mp4:
             print(f"  WARNING: ignoring {n_mp4-n} extra mp4 frames (no matching depth)")
 
-        # Move/rename to oak/frames/<idx>.png
+        # Move to oak/frames/<idx>.png. shutil.move() (not Path.rename()) so
+        # it works when tmp_frames is on tmpfs and oak_dir is on disk —
+        # rename() raises EXDEV across filesystems.
         for idx in range(n):
-            (tmp_frames / f"{idx:06d}.png").rename(oak_dir / "frames" / f"{idx:06d}.png")
+            shutil.move(str(tmp_frames / f"{idx:06d}.png"),
+                        str(oak_dir / "frames" / f"{idx:06d}.png"))
 
         # Copy depth PNGs (named by seq) → oak/depth/<idx>.png
         for idx, (seq, _) in enumerate(matched[:n]):
